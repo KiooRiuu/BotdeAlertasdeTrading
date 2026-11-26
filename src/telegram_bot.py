@@ -1,24 +1,24 @@
 """
-Bot de Telegram para alertas de trading.
-Comandos disponibles:
-  /start        - Bienvenida y ayuda
-  /precio BTC   - Ver precio actual
-  /alertas      - Listar alertas activas
-  /agregar      - Agregar nueva alerta
-  /eliminar SYM - Eliminar alerta
-  /analisis BTC - Análisis técnico completo
-  /resumen      - Resumen de todos los activos monitoreados
+Bot de Telegram visual para alertas de trading (soporta chats privados y grupos).
+Incluye menú interactivo con botones para no depender de comandos escritos.
 """
 
+import html
 import logging
 import os
 
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
+from telegram import (
+    BotCommand,
+    ForceReply,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Update,
+)
 from telegram.ext import (
     Application,
+    CallbackQueryHandler,
     CommandHandler,
     ContextTypes,
-    CallbackQueryHandler,
     ConversationHandler,
     MessageHandler,
     filters,
@@ -30,8 +30,20 @@ from .price_monitor import PriceMonitor
 
 logger = logging.getLogger(__name__)
 
-# Estados para conversación de agregar alerta
-SYMBOL, ASSET_TYPE, TAKE_PROFIT, STOP_LOSS = range(4)
+# Estados para flujos donde el usuario escribe un dato
+CUSTOM_LOOKUP_SYMBOL, ADD_SYMBOL, ADD_TP, ADD_SL = range(4)
+
+# Activos populares mostrados como botones rápidos
+POPULAR_ASSETS = [
+    ("🪙 BTC", "BTCUSDT", "crypto"),
+    ("🪙 ETH", "ETHUSDT", "crypto"),
+    ("🪙 SOL", "SOLUSDT", "crypto"),
+    ("🪙 BNB", "BNBUSDT", "crypto"),
+    ("📊 AAPL", "AAPL", "stock"),
+    ("📊 TSLA", "TSLA", "stock"),
+    ("📊 NVDA", "NVDA", "stock"),
+    ("💱 EUR/USD", "EURUSD=X", "forex"),
+]
 
 
 class TradingBot:
@@ -64,183 +76,492 @@ class TradingBot:
         return "stock"
 
     # ============================================================
-    # COMANDOS
+    # TECLADOS VISUALES (BOTONES)
+    # ============================================================
+
+    @staticmethod
+    def _main_menu_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([
+            [
+                InlineKeyboardButton("💵 Ver Precio", callback_data="menu|price"),
+                InlineKeyboardButton("📈 Análisis", callback_data="menu|ta"),
+            ],
+            [
+                InlineKeyboardButton("➕ Nueva Alerta", callback_data="menu|add"),
+                InlineKeyboardButton("🔔 Mis Alertas", callback_data="menu|alerts"),
+            ],
+            [
+                InlineKeyboardButton("📋 Resumen Mercado", callback_data="menu|summary"),
+                InlineKeyboardButton("🗑️ Eliminar Alerta", callback_data="menu|remove"),
+            ],
+        ])
+
+    @staticmethod
+    def _back_menu_keyboard() -> InlineKeyboardMarkup:
+        return InlineKeyboardMarkup([[InlineKeyboardButton("🏠 Menú Principal", callback_data="menu|home")]])
+
+    @staticmethod
+    def _asset_picker_keyboard(action_prefix: str) -> InlineKeyboardMarkup:
+        """Genera cuadrícula de activos populares + botón de escribir otro."""
+        rows = []
+        for i in range(0, len(POPULAR_ASSETS), 2):
+            pair = POPULAR_ASSETS[i : i + 2]
+            rows.append([
+                InlineKeyboardButton(label, callback_data=f"{action_prefix}|{sym}|{atype}")
+                for label, sym, atype in pair
+            ])
+        rows.append([InlineKeyboardButton("✍️ Escribir otro símbolo", callback_data=f"{action_prefix}_custom")])
+        rows.append([InlineKeyboardButton("🏠 Menú Principal", callback_data="menu|home")])
+        return InlineKeyboardMarkup(rows)
+
+    @staticmethod
+    def _main_menu_text() -> str:
+        return (
+            "🤖 <b>Bot de Alertas de Trading</b>\n\n"
+            "Elige una opción tocando los botones:\n\n"
+            "⚠️ <i>Aviso: Las alertas y señales técnicas son informativas, no predicciones seguras.</i>"
+        )
+
+    # ============================================================
+    # FORMATO DE RESPUESTAS
+    # ============================================================
+
+    def _format_price_message(self, symbol: str, asset_type: str) -> str:
+        price_data = self.price_monitor.get_price(symbol, asset_type)
+        if not price_data:
+            return f"❌ No se pudo obtener el precio de <b>{html.escape(symbol)}</b>."
+
+        change_str = ""
+        if price_data.change_24h is not None:
+            emoji = "📈" if price_data.change_24h >= 0 else "📉"
+            change_str = f"\n{emoji} Cambio 24h: <b>{price_data.change_24h:+.2f}%</b>"
+
+        extra = ""
+        if price_data.high_24h:
+            extra += f"\n🔺 Máximo 24h: ${price_data.high_24h:,.4f}"
+        if price_data.low_24h:
+            extra += f"\n🔻 Mínimo 24h: ${price_data.low_24h:,.4f}"
+
+        return (
+            f"💰 <b>{html.escape(symbol)}</b>\n\n"
+            f"💵 Precio actual: <b>${price_data.price:,.4f}</b>"
+            f"{change_str}{extra}\n"
+            f"📡 Fuente: {html.escape(price_data.source)}"
+        )
+
+    def _format_alerts_message(self) -> str:
+        active = self.alert_manager.get_active_alerts()
+        if not active:
+            return "📭 No hay alertas activas.\nPulsa <b>➕ Nueva Alerta</b> para crear una."
+
+        lines = ["🔔 <b>Alertas Activas:</b>\n"]
+        for a in active:
+            emoji = {"crypto": "🪙", "stock": "📊", "forex": "💱"}.get(a.asset_type, "📌")
+            note = f"\n  📝 {html.escape(a.note)}" if a.note else ""
+            lines.append(
+                f"{emoji} <b>{html.escape(a.symbol)}</b>\n"
+                f"  🟢 Vender arriba (TP): <b>${a.take_profit:,.4f}</b>\n"
+                f"  🔴 Vender abajo (SL): <b>${a.stop_loss:,.4f}</b>{note}\n"
+            )
+        return "\n".join(lines)
+
+    def _format_summary_message(self) -> str:
+        active = self.alert_manager.get_active_alerts()
+        if not active:
+            return "📭 No hay alertas activas para resumir."
+
+        lines = ["📋 <b>Resumen de Mercado</b>\n"]
+        for alert in active:
+            price_data = self.price_monitor.get_price(alert.symbol, alert.asset_type)
+            if price_data:
+                price = price_data.price
+                tp_dist = ((alert.take_profit - price) / price) * 100
+                sl_dist = ((price - alert.stop_loss) / price) * 100
+                status = "🟢" if tp_dist > 0 and sl_dist > 0 else "🟡" if tp_dist < 2 or sl_dist < 2 else "🔴"
+                change_str = f" ({price_data.change_24h:+.2f}%)" if price_data.change_24h is not None else ""
+                lines.append(
+                    f"{status} <b>{html.escape(alert.symbol)}</b>: ${price:,.4f}{change_str}\n"
+                    f"  ↗️ TP: ${alert.take_profit:,.4f} ({tp_dist:+.1f}%)\n"
+                    f"  ↘️ SL: ${alert.stop_loss:,.4f} (-{sl_dist:.1f}%)\n"
+                )
+            else:
+                lines.append(f"❓ <b>{html.escape(alert.symbol)}</b>: Sin datos\n")
+        return "\n".join(lines)
+
+    # ============================================================
+    # COMANDOS DIRECTOS (/start, /menu, etc.)
     # ============================================================
 
     async def cmd_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Mensaje de bienvenida."""
+        """Despliega automáticamente el menú visual de botones."""
         if not self._is_authorized(update):
             await update.message.reply_text("⛔ No autorizado.")
             return
 
         await update.message.reply_text(
-            "🤖 *Bot de Alertas de Trading*\n\n"
-            "Comandos disponibles:\n\n"
-            "📊 */precio* `BTCUSDT` — Ver precio actual\n"
-            "🔔 */alertas* — Ver alertas activas\n"
-            "➕ */agregar* — Crear nueva alerta\n"
-            "❌ */eliminar* `BTCUSDT` — Eliminar alerta\n"
-            "📈 */analisis* `BTCUSDT` — Análisis técnico\n"
-            "📋 */resumen* — Resumen de mercado\n"
-            "🆔 */miid* — Ver tu Chat ID\n\n"
-            "⚠️ *DISCLAIMER*: Este bot NO da consejos financieros.\n"
-            "Las señales son indicadores técnicos, NO predicciones.",
-            parse_mode="Markdown",
+            self._main_menu_text(),
+            reply_markup=self._main_menu_keyboard(),
+            parse_mode="HTML",
         )
 
     async def cmd_my_id(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Muestra el chat ID del usuario o grupo actual (útil para configurar)."""
+        """Muestra el chat ID del usuario o grupo actual."""
         chat_type = update.effective_chat.type
         label = "del grupo" if chat_type in ("group", "supergroup") else "de este chat"
         await update.message.reply_text(
-            f"🆔 El Chat ID {label} es: `{update.effective_chat.id}`",
-            parse_mode="Markdown",
+            f"🆔 El Chat ID {label} es: <code>{update.effective_chat.id}</code>",
+            parse_mode="HTML",
         )
 
     async def cmd_price(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Muestra el precio actual de un activo."""
         if not self._is_authorized(update):
             return
-
         if not context.args:
-            await update.message.reply_text("Uso: /precio BTCUSDT (crypto) o /precio AAPL (acción)")
+            await update.message.reply_text(
+                "💵 Elige un activo para ver su precio:",
+                reply_markup=self._asset_picker_keyboard("price"),
+            )
             return
 
         symbol = context.args[0].upper()
         asset_type = self._detect_asset_type(symbol)
-
-        msg = await update.message.reply_text(f"⏳ Obteniendo precio de {symbol}...")
-        price_data = self.price_monitor.get_price(symbol, asset_type)
-
-        if price_data:
-            change_str = ""
-            if price_data.change_24h is not None:
-                emoji = "📈" if price_data.change_24h >= 0 else "📉"
-                change_str = f"\n{emoji} Cambio 24h: {price_data.change_24h:+.2f}%"
-
-            extra = ""
-            if price_data.high_24h:
-                extra += f"\n🔺 Máximo 24h: ${price_data.high_24h:,.4f}"
-            if price_data.low_24h:
-                extra += f"\n🔻 Mínimo 24h: ${price_data.low_24h:,.4f}"
-
-            await msg.edit_text(
-                f"💰 *{symbol}*\n\n"
-                f"💵 Precio: ${price_data.price:,.4f}"
-                f"{change_str}{extra}\n"
-                f"📡 Fuente: {price_data.source}",
-                parse_mode="Markdown",
-            )
-        else:
-            await msg.edit_text(f"❌ No se pudo obtener el precio de {symbol}")
+        msg = await update.message.reply_text(f"⏳ Obteniendo precio de {html.escape(symbol)}...", parse_mode="HTML")
+        await msg.edit_text(
+            self._format_price_message(symbol, asset_type),
+            reply_markup=self._back_menu_keyboard(),
+            parse_mode="HTML",
+        )
 
     async def cmd_alerts(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Lista alertas activas."""
         if not self._is_authorized(update):
             return
+        await update.message.reply_text(
+            self._format_alerts_message(),
+            reply_markup=self._back_menu_keyboard(),
+            parse_mode="HTML",
+        )
 
-        active = self.alert_manager.get_active_alerts()
-        if not active:
-            await update.message.reply_text("📭 No hay alertas activas.\nUsa /agregar para crear una.")
+    async def cmd_remove(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._is_authorized(update):
+            return
+        if not context.args:
+            await self._send_remove_menu(update.message, is_edit=False)
             return
 
-        lines = ["🔔 *Alertas Activas:*\n"]
-        for a in active:
-            emoji = {"crypto": "🪙", "stock": "📊", "forex": "💱"}.get(a.asset_type, "📌")
-            lines.append(
-                f"{emoji} *{a.symbol}*\n"
-                f"  🟢 Take Profit: ${a.take_profit:,.4f}\n"
-                f"  🔴 Stop Loss: ${a.stop_loss:,.4f}\n"
-                f"  {'📝 ' + a.note if a.note else ''}\n"
+        symbol = context.args[0].upper()
+        if self.alert_manager.remove_alert(symbol):
+            await update.message.reply_text(f"✅ Alerta para <b>{html.escape(symbol)}</b> eliminada.", reply_markup=self._back_menu_keyboard(), parse_mode="HTML")
+        else:
+            await update.message.reply_text(f"❌ No se encontró alerta para <b>{html.escape(symbol)}</b>.", reply_markup=self._back_menu_keyboard(), parse_mode="HTML")
+
+    async def cmd_analysis(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._is_authorized(update):
+            return
+        if not context.args:
+            await update.message.reply_text(
+                "📈 Elige un activo para analizar:",
+                reply_markup=self._asset_picker_keyboard("ta"),
+            )
+            return
+
+        symbol = context.args[0].upper()
+        asset_type = self._detect_asset_type(symbol)
+        msg = await update.message.reply_text(f"⏳ Analizando {html.escape(symbol)}...", parse_mode="HTML")
+        signal = ta_module.analyze(symbol, asset_type)
+        if signal:
+            await msg.edit_text(
+                f"📈 <b>Análisis Técnico</b>\n\n{html.escape(signal.summary)}\n\n"
+                f"⚠️ <i>Esto NO es consejo financiero. Son indicadores matemáticos.</i>",
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
+            )
+        else:
+            await msg.edit_text(
+                f"❌ No se pudo analizar <b>{html.escape(symbol)}</b>. Verifica el símbolo.",
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
             )
 
-        await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+    async def cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        if not self._is_authorized(update):
+            return
+        msg = await update.message.reply_text("⏳ Generando resumen...")
+        await msg.edit_text(
+            self._format_summary_message(),
+            reply_markup=self._back_menu_keyboard(),
+            parse_mode="HTML",
+        )
+
+    # ============================================================
+    # MENÚ VISUAL Y NAVEGACIÓN POR BOTONES
+    # ============================================================
+
+    async def _send_remove_menu(self, message, is_edit: bool = True):
+        active = self.alert_manager.get_active_alerts()
+        if not active:
+            text = "📭 No hay alertas activas para eliminar."
+            kb = self._back_menu_keyboard()
+        else:
+            text = "🗑️ <b>Toca la alerta que deseas eliminar:</b>"
+            rows = [
+                [InlineKeyboardButton(f"❌ {a.symbol} (TP ${a.take_profit:,.2f} / SL ${a.stop_loss:,.2f})", callback_data=f"del|{a.symbol}")]
+                for a in active
+            ]
+            rows.append([InlineKeyboardButton("🏠 Menú Principal", callback_data="menu|home")])
+            kb = InlineKeyboardMarkup(rows)
+
+        if is_edit:
+            await message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    async def cb_menu_router(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Maneja los botones del menú principal y acciones de un toque."""
+        query = update.callback_query
+        if not self._is_authorized(update):
+            await query.answer("⛔ No autorizado", show_alert=True)
+            return
+        await query.answer()
+
+        parts = query.data.split("|")
+        section = parts[0]
+
+        if section == "menu":
+            sub = parts[1]
+            if sub == "home":
+                await query.edit_message_text(self._main_menu_text(), reply_markup=self._main_menu_keyboard(), parse_mode="HTML")
+            elif sub == "price":
+                await query.edit_message_text("💵 <b>Ver Precio</b>\nElige un activo:", reply_markup=self._asset_picker_keyboard("price"), parse_mode="HTML")
+            elif sub == "ta":
+                await query.edit_message_text("📈 <b>Análisis Técnico</b>\nElige un activo:", reply_markup=self._asset_picker_keyboard("ta"), parse_mode="HTML")
+            elif sub == "add":
+                await query.edit_message_text("➕ <b>Nueva Alerta</b>\nElige el activo a vigilar:", reply_markup=self._asset_picker_keyboard("add"), parse_mode="HTML")
+            elif sub == "alerts":
+                await query.edit_message_text(self._format_alerts_message(), reply_markup=self._back_menu_keyboard(), parse_mode="HTML")
+            elif sub == "summary":
+                await query.edit_message_text("⏳ Generando resumen...")
+                await query.edit_message_text(self._format_summary_message(), reply_markup=self._back_menu_keyboard(), parse_mode="HTML")
+            elif sub == "remove":
+                await self._send_remove_menu(query.message, is_edit=True)
+
+        elif section == "price" and len(parts) == 3:
+            _, symbol, asset_type = parts
+            await query.edit_message_text(f"⏳ Obteniendo precio de {html.escape(symbol)}...", parse_mode="HTML")
+            await query.edit_message_text(
+                self._format_price_message(symbol, asset_type),
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif section == "ta" and len(parts) == 3:
+            _, symbol, asset_type = parts
+            await query.edit_message_text(f"⏳ Analizando {html.escape(symbol)}...", parse_mode="HTML")
+            signal = ta_module.analyze(symbol, asset_type)
+            if signal:
+                text = (
+                    f"📈 <b>Análisis Técnico</b>\n\n{html.escape(signal.summary)}\n\n"
+                    f"⚠️ <i>Esto NO es consejo financiero. Son indicadores matemáticos.</i>"
+                )
+            else:
+                text = f"❌ No se pudo analizar <b>{html.escape(symbol)}</b>."
+            await query.edit_message_text(text, reply_markup=self._back_menu_keyboard(), parse_mode="HTML")
+
+        elif section == "del" and len(parts) == 2:
+            symbol = parts[1]
+            self.alert_manager.remove_alert(symbol)
+            await query.edit_message_text(
+                f"✅ Alerta para <b>{html.escape(symbol)}</b> eliminada.",
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
+            )
+
+        elif section == "add" and len(parts) == 3:
+            _, symbol, asset_type = parts
+            await self._show_alert_threshold_options(query.message, symbol, asset_type, is_edit=True)
+
+        elif section == "addpct" and len(parts) == 5:
+            _, symbol, asset_type, tp_str, sl_str = parts
+            tp, sl = float(tp_str), float(sl_str)
+            alert = self.alert_manager.add_alert(symbol=symbol, asset_type=asset_type, take_profit=tp, stop_loss=sl)
+            await query.edit_message_text(
+                f"✅ <b>Alerta creada:</b>\n\n"
+                f"📌 {html.escape(alert.symbol)} ({html.escape(alert.asset_type)})\n"
+                f"🟢 Vender arriba (TP): <b>${alert.take_profit:,.4f}</b>\n"
+                f"🔴 Vender abajo (SL): <b>${alert.stop_loss:,.4f}</b>\n\n"
+                f"El bot avisará cuando el precio cruce estos topes.",
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
+            )
+
+    async def _show_alert_threshold_options(self, message, symbol: str, asset_type: str, is_edit: bool):
+        """Muestra topes rápidos (+5%/-3%, etc.) según precio actual + opción manual."""
+        price_data = self.price_monitor.get_price(symbol, asset_type)
+        rows = []
+        price_info = ""
+
+        if price_data and price_data.price > 0:
+            p = price_data.price
+            price_info = f"\n💵 Precio actual: <b>${p:,.4f}</b>\n"
+            presets = [(5, 3), (10, 5), (15, 8)]
+            for up_pct, down_pct in presets:
+                tp = round(p * (1 + up_pct / 100), 4)
+                sl = round(p * (1 - down_pct / 100), 4)
+                rows.append([
+                    InlineKeyboardButton(
+                        f"🎯 +{up_pct}% (${tp:,.2f}) / -{down_pct}% (${sl:,.2f})",
+                        callback_data=f"addpct|{symbol}|{asset_type}|{tp}|{sl}",
+                    )
+                ])
+
+        rows.append([InlineKeyboardButton("✍️ Escribir topes exactos", callback_data=f"addexact|{symbol}|{asset_type}")])
+        rows.append([InlineKeyboardButton("🏠 Menú Principal", callback_data="menu|home")])
+
+        text = f"➕ <b>Nueva Alerta: {html.escape(symbol)}</b>{price_info}\nElige unos topes automáticos o escríbelos exactos:"
+        kb = InlineKeyboardMarkup(rows)
+        if is_edit:
+            await message.edit_text(text, reply_markup=kb, parse_mode="HTML")
+        else:
+            await message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+
+    # ============================================================
+    # FLUJOS CONVERSACIONALES (PARA ESCRIBIR SÍMBOLOS O PRECIOS)
+    # ============================================================
+
+    async def cb_custom_lookup_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Pide escribir un símbolo cuando elige 'Escribir otro' en Precio o Análisis."""
+        query = update.callback_query
+        if not self._is_authorized(update):
+            await query.answer("⛔ No autorizado", show_alert=True)
+            return ConversationHandler.END
+        await query.answer()
+
+        action = "price" if query.data.startswith("price") else "ta"
+        context.user_data["lookup_action"] = action
+        await query.message.reply_text(
+            "✍️ Escribe el símbolo que quieres consultar:\n"
+            "• Crypto: <code>BTCUSDT</code>, <code>XRPUSDT</code>\n"
+            "• Acción: <code>AAPL</code>, <code>MSFT</code>\n"
+            "• Forex: <code>EURUSD=X</code>",
+            reply_markup=ForceReply(selective=True),
+            parse_mode="HTML",
+        )
+        return CUSTOM_LOOKUP_SYMBOL
+
+    async def msg_custom_lookup_symbol(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        symbol = update.message.text.upper().strip()
+        asset_type = self._detect_asset_type(symbol)
+        action = context.user_data.pop("lookup_action", "price")
+
+        if action == "price":
+            msg = await update.message.reply_text(f"⏳ Obteniendo precio de {html.escape(symbol)}...", parse_mode="HTML")
+            await msg.edit_text(
+                self._format_price_message(symbol, asset_type),
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
+            )
+        else:
+            msg = await update.message.reply_text(f"⏳ Analizando {html.escape(symbol)}...", parse_mode="HTML")
+            signal = ta_module.analyze(symbol, asset_type)
+            if signal:
+                text = (
+                    f"📈 <b>Análisis Técnico</b>\n\n{html.escape(signal.summary)}\n\n"
+                    f"⚠️ <i>Esto NO es consejo financiero. Son indicadores matemáticos.</i>"
+                )
+            else:
+                text = f"❌ No se pudo analizar <b>{html.escape(symbol)}</b>."
+            await msg.edit_text(text, reply_markup=self._back_menu_keyboard(), parse_mode="HTML")
+
+        return ConversationHandler.END
 
     async def cmd_add_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Inicia el flujo para agregar una alerta (o crea en 1 línea si pasan args)."""
+        """/agregar desde comando: rápido en 1 línea o menú visual."""
         if not self._is_authorized(update):
             return ConversationHandler.END
 
-        # Modo rápido ideal para grupos: /agregar BTCUSDT 105000 95000
         if len(context.args) >= 3:
             symbol = context.args[0].upper().strip()
             try:
                 tp = float(context.args[1].replace(",", "").strip())
                 sl = float(context.args[2].replace(",", "").strip())
             except ValueError:
-                await update.message.reply_text("❌ Formato inválido. Ejemplo: `/agregar BTCUSDT 105000 95000`", parse_mode="Markdown")
+                await update.message.reply_text("❌ Formato inválido. Ejemplo: <code>/agregar BTCUSDT 105000 95000</code>", parse_mode="HTML")
                 return ConversationHandler.END
 
             asset_type = self._detect_asset_type(symbol)
-            alert = self.alert_manager.add_alert(
-                symbol=symbol,
-                asset_type=asset_type,
-                take_profit=tp,
-                stop_loss=sl,
-            )
+            alert = self.alert_manager.add_alert(symbol=symbol, asset_type=asset_type, take_profit=tp, stop_loss=sl)
             await update.message.reply_text(
-                f"✅ *Alerta creada:*\n\n"
-                f"📌 {alert.symbol} ({alert.asset_type})\n"
-                f"🟢 Take Profit: ${alert.take_profit:,.4f}\n"
-                f"🔴 Stop Loss: ${alert.stop_loss:,.4f}",
-                parse_mode="Markdown",
+                f"✅ <b>Alerta creada:</b>\n\n"
+                f"📌 {html.escape(alert.symbol)} ({html.escape(alert.asset_type)})\n"
+                f"🟢 Take Profit: <b>${alert.take_profit:,.4f}</b>\n"
+                f"🔴 Stop Loss: <b>${alert.stop_loss:,.4f}</b>",
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
             )
             return ConversationHandler.END
 
-        context.user_data["new_alert"] = {}
         await update.message.reply_text(
-            "➕ *Agregar nueva alerta*\n\n"
-            "Modo rápido: `/agregar BTCUSDT 105000 95000`\n\n"
-            "O responde con el símbolo del activo:\n"
-            "• Crypto: `BTCUSDT`, `ETHUSDT`\n"
-            "• Acción: `AAPL`, `TSLA`\n"
-            "• Forex: `EURUSD=X`",
-            parse_mode="Markdown",
+            "➕ <b>Nueva Alerta</b>\nElige el activo a vigilar:",
+            reply_markup=self._asset_picker_keyboard("add"),
+            parse_mode="HTML",
         )
-        return SYMBOL
+        return ConversationHandler.END
 
-    async def cmd_add_symbol(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Recibe el símbolo."""
-        alert_data = context.user_data.setdefault("new_alert", {})
-        alert_data["symbol"] = update.message.text.upper().strip()
-        keyboard = [
-            [
-                InlineKeyboardButton("🪙 Crypto", callback_data="type_crypto"),
-                InlineKeyboardButton("📊 Acción", callback_data="type_stock"),
-                InlineKeyboardButton("💱 Forex", callback_data="type_forex"),
-            ]
-        ]
-        await update.message.reply_text(
-            f"Símbolo: *{alert_data['symbol']}*\n\n¿Qué tipo de activo es?",
-            reply_markup=InlineKeyboardMarkup(keyboard),
-            parse_mode="Markdown",
-        )
-        return ASSET_TYPE
-
-    async def cmd_add_type(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Recibe el tipo de activo."""
+    async def cb_add_custom_symbol(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         query = update.callback_query
+        if not self._is_authorized(update):
+            await query.answer("⛔ No autorizado", show_alert=True)
+            return ConversationHandler.END
         await query.answer()
-        asset_type = query.data.replace("type_", "")
-        alert_data = context.user_data.setdefault("new_alert", {})
-        alert_data["asset_type"] = asset_type
-        await query.edit_message_text(f"Tipo: *{asset_type}*\n\n💰 Escribe el precio de *Take Profit* (venta arriba):", parse_mode="Markdown")
-        return TAKE_PROFIT
 
-    async def cmd_add_tp(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Recibe take profit."""
+        await query.message.reply_text(
+            "✍️ Escribe el símbolo para la alerta (ej: <code>BTCUSDT</code>, <code>AAPL</code>, <code>EURUSD=X</code>):",
+            reply_markup=ForceReply(selective=True),
+            parse_mode="HTML",
+        )
+        return ADD_SYMBOL
+
+    async def msg_add_custom_symbol(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        symbol = update.message.text.upper().strip()
+        asset_type = self._detect_asset_type(symbol)
+        await self._show_alert_threshold_options(update.message, symbol, asset_type, is_edit=False)
+        return ConversationHandler.END
+
+    async def cb_add_exact_start(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        query = update.callback_query
+        if not self._is_authorized(update):
+            await query.answer("⛔ No autorizado", show_alert=True)
+            return ConversationHandler.END
+        await query.answer()
+
+        _, symbol, asset_type = query.data.split("|")
+        context.user_data["new_alert"] = {"symbol": symbol, "asset_type": asset_type}
+        await query.message.reply_text(
+            f"💰 <b>{html.escape(symbol)}</b>\nEscribe el precio de <b>Take Profit</b> (tope arriba para vender):",
+            reply_markup=ForceReply(selective=True),
+            parse_mode="HTML",
+        )
+        return ADD_TP
+
+    async def msg_add_tp(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             tp = float(update.message.text.replace(",", "").strip())
             alert_data = context.user_data.setdefault("new_alert", {})
             alert_data["take_profit"] = tp
-            await update.message.reply_text(f"🟢 Take Profit: ${tp:,.4f}\n\n🛑 Ahora escribe el precio de *Stop Loss* (venta abajo):", parse_mode="Markdown")
-            return STOP_LOSS
+            await update.message.reply_text(
+                f"🟢 Take Profit: <b>${tp:,.4f}</b>\n\n🛑 Ahora escribe el precio de <b>Stop Loss</b> (tope abajo para limitar pérdida):",
+                reply_markup=ForceReply(selective=True),
+                parse_mode="HTML",
+            )
+            return ADD_SL
         except ValueError:
-            await update.message.reply_text("❌ Número inválido. Escribe solo el precio (ej: 105000.50):")
-            return TAKE_PROFIT
+            await update.message.reply_text(
+                "❌ Número inválido. Escribe solo el precio (ej: <code>123.03</code>):",
+                reply_markup=ForceReply(selective=True),
+                parse_mode="HTML",
+            )
+            return ADD_TP
 
-    async def cmd_add_sl(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Recibe stop loss y guarda la alerta."""
+    async def msg_add_sl(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             sl = float(update.message.text.replace(",", "").strip())
             data = context.user_data.pop("new_alert", {})
@@ -251,95 +572,35 @@ class TradingBot:
                 stop_loss=sl,
             )
             await update.message.reply_text(
-                f"✅ *Alerta creada:*\n\n"
-                f"📌 {alert.symbol} ({alert.asset_type})\n"
-                f"🟢 Take Profit: ${alert.take_profit:,.4f}\n"
-                f"🔴 Stop Loss: ${sl:,.4f}\n\n"
-                f"El bot te avisará cuando el precio cruce estos niveles.",
-                parse_mode="Markdown",
+                f"✅ <b>Alerta creada:</b>\n\n"
+                f"📌 {html.escape(alert.symbol)} ({html.escape(alert.asset_type)})\n"
+                f"🟢 Take Profit: <b>${alert.take_profit:,.4f}</b>\n"
+                f"🔴 Stop Loss: <b>${sl:,.4f}</b>\n\n"
+                f"El bot avisará cuando el precio cruce estos topes.",
+                reply_markup=self._back_menu_keyboard(),
+                parse_mode="HTML",
             )
             return ConversationHandler.END
         except ValueError:
-            await update.message.reply_text("❌ Número inválido. Escribe solo el precio:")
-            return STOP_LOSS
+            await update.message.reply_text(
+                "❌ Número inválido. Escribe solo el precio (ej: <code>120.00</code>):",
+                reply_markup=ForceReply(selective=True),
+                parse_mode="HTML",
+            )
+            return ADD_SL
 
-    async def cmd_add_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Cancela el flujo de agregar."""
-        await update.message.reply_text("❌ Operación cancelada.")
+    async def cmd_cancel(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        context.user_data.pop("new_alert", None)
+        context.user_data.pop("lookup_action", None)
+        await update.message.reply_text("❌ Operación cancelada.", reply_markup=self._back_menu_keyboard())
         return ConversationHandler.END
 
-    async def cmd_remove(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Elimina una alerta."""
-        if not self._is_authorized(update):
-            return
-
-        if not context.args:
-            await update.message.reply_text("Uso: /eliminar BTCUSDT")
-            return
-
-        symbol = context.args[0].upper()
-        if self.alert_manager.remove_alert(symbol):
-            await update.message.reply_text(f"✅ Alerta para {symbol} eliminada.")
-        else:
-            await update.message.reply_text(f"❌ No se encontró alerta para {symbol}.")
-
-    async def cmd_analysis(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Análisis técnico de un activo."""
-        if not self._is_authorized(update):
-            return
-
-        if not context.args:
-            await update.message.reply_text("Uso: /analisis BTCUSDT")
-            return
-
-        symbol = context.args[0].upper()
-        asset_type = self._detect_asset_type(symbol)
-
-        msg = await update.message.reply_text(f"⏳ Analizando {symbol}...")
-        signal = ta_module.analyze(symbol, asset_type)
-
-        if signal:
-            await msg.edit_text(
-                f"📈 *Análisis Técnico*\n\n{signal.summary}\n\n"
-                f"⚠️ _Esto NO es consejo financiero. Son indicadores matemáticos._",
-                parse_mode="Markdown",
-            )
-        else:
-            await msg.edit_text(f"❌ No se pudo analizar {symbol}. Verifica el símbolo.")
-
-    async def cmd_summary(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
-        """Resumen de todos los activos monitoreados."""
-        if not self._is_authorized(update):
-            return
-
-        active = self.alert_manager.get_active_alerts()
-        if not active:
-            await update.message.reply_text("📭 No hay alertas activas para resumir.")
-            return
-
-        msg = await update.message.reply_text("⏳ Generando resumen...")
-
-        lines = ["📋 *Resumen de Mercado*\n"]
-        for alert in active:
-            price_data = self.price_monitor.get_price(alert.symbol, alert.asset_type)
-            if price_data:
-                price = price_data.price
-                # Distancia a objetivos
-                tp_dist = ((alert.take_profit - price) / price) * 100
-                sl_dist = ((price - alert.stop_loss) / price) * 100
-
-                status = "🟢" if tp_dist > 0 and sl_dist > 0 else "🟡" if tp_dist < 2 or sl_dist < 2 else "🔴"
-
-                change_str = f" ({price_data.change_24h:+.2f}%)" if price_data.change_24h else ""
-                lines.append(
-                    f"{status} *{alert.symbol}*: ${price:,.4f}{change_str}\n"
-                    f"  ↗️ TP: ${alert.take_profit:,.4f} ({tp_dist:+.1f}%)\n"
-                    f"  ↘️ SL: ${alert.stop_loss:,.4f} (-{sl_dist:.1f}%)\n"
-                )
-            else:
-                lines.append(f"❓ *{alert.symbol}*: Sin datos\n")
-
-        await msg.edit_text("\n".join(lines), parse_mode="Markdown")
+    async def cb_abort_to_menu(self, update: Update, context: ContextTypes.DEFAULT_TYPE):
+        """Sale de cualquier flujo de texto si el usuario pulsa un botón del menú."""
+        context.user_data.pop("new_alert", None)
+        context.user_data.pop("lookup_action", None)
+        await self.cb_menu_router(update, context)
+        return ConversationHandler.END
 
     # ============================================================
     # MONITOREO EN BACKGROUND
@@ -359,7 +620,6 @@ class TradingBot:
                         await context.bot.send_message(
                             chat_id=chat_id,
                             text=triggered.message,
-                            parse_mode="Markdown",
                         )
                         logger.info(f"Alerta enviada a {chat_id}: {triggered.trigger_type} para {alert.symbol}")
                     except Exception as e:
@@ -369,43 +629,81 @@ class TradingBot:
     # INICIAR BOT
     # ============================================================
 
+    @staticmethod
+    async def _post_init(application: Application):
+        """Registra los comandos en el botón Menú nativo de Telegram."""
+        await application.bot.set_my_commands([
+            BotCommand("menu", "Abrir menú visual con botones"),
+            BotCommand("start", "Iniciar y mostrar menú"),
+            BotCommand("precio", "Ver precio actual"),
+            BotCommand("agregar", "Crear nueva alerta"),
+            BotCommand("alertas", "Ver alertas activas"),
+            BotCommand("analisis", "Análisis técnico"),
+            BotCommand("resumen", "Resumen del mercado"),
+            BotCommand("miid", "Ver ID de este chat o grupo"),
+        ])
+
     def run(self):
         """Inicia el bot."""
         if not self.token:
             logger.error("TELEGRAM_BOT_TOKEN no configurado!")
             return
 
-        self.app = Application.builder().token(self.token).build()
+        self.app = Application.builder().token(self.token).post_init(self._post_init).build()
 
-        # Comandos simples
-        self.app.add_handler(CommandHandler("start", self.cmd_start))
-        self.app.add_handler(CommandHandler("ayuda", self.cmd_start))
+        conv_fallbacks = [
+            CommandHandler("cancelar", self.cmd_cancel),
+            CallbackQueryHandler(self.cb_abort_to_menu, pattern=r"^(menu|price|ta|add|addpct|del)\|"),
+        ]
+
+        # Flujos conversacionales (antes del router general de callbacks)
+        lookup_conv = ConversationHandler(
+            entry_points=[CallbackQueryHandler(self.cb_custom_lookup_start, pattern=r"^(price_custom|ta_custom)$")],
+            states={
+                CUSTOM_LOOKUP_SYMBOL: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.msg_custom_lookup_symbol)],
+            },
+            fallbacks=conv_fallbacks,
+        )
+        self.app.add_handler(lookup_conv)
+
+        add_custom_conv = ConversationHandler(
+            entry_points=[CallbackQueryHandler(self.cb_add_custom_symbol, pattern=r"^add_custom$")],
+            states={
+                ADD_SYMBOL: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.msg_add_custom_symbol)],
+            },
+            fallbacks=conv_fallbacks,
+        )
+        self.app.add_handler(add_custom_conv)
+
+        add_exact_conv = ConversationHandler(
+            entry_points=[CallbackQueryHandler(self.cb_add_exact_start, pattern=r"^addexact\|")],
+            states={
+                ADD_TP: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.msg_add_tp)],
+                ADD_SL: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.msg_add_sl)],
+            },
+            fallbacks=conv_fallbacks,
+        )
+        self.app.add_handler(add_exact_conv)
+
+        # Comandos
+        self.app.add_handler(CommandHandler(["start", "menu", "ayuda"], self.cmd_start))
         self.app.add_handler(CommandHandler("miid", self.cmd_my_id))
         self.app.add_handler(CommandHandler("precio", self.cmd_price))
         self.app.add_handler(CommandHandler("alertas", self.cmd_alerts))
+        self.app.add_handler(CommandHandler("agregar", self.cmd_add_start))
         self.app.add_handler(CommandHandler("eliminar", self.cmd_remove))
         self.app.add_handler(CommandHandler("analisis", self.cmd_analysis))
         self.app.add_handler(CommandHandler("resumen", self.cmd_summary))
 
-        # Flujo conversacional para agregar alerta
-        conv_handler = ConversationHandler(
-            entry_points=[CommandHandler("agregar", self.cmd_add_start)],
-            states={
-                SYMBOL: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.cmd_add_symbol)],
-                ASSET_TYPE: [CallbackQueryHandler(self.cmd_add_type, pattern="^type_")],
-                TAKE_PROFIT: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.cmd_add_tp)],
-                STOP_LOSS: [MessageHandler(filters.TEXT & ~filters.COMMAND, self.cmd_add_sl)],
-            },
-            fallbacks=[CommandHandler("cancelar", self.cmd_add_cancel)],
-        )
-        self.app.add_handler(conv_handler)
+        # Router visual de botones inline
+        self.app.add_handler(CallbackQueryHandler(self.cb_menu_router))
 
         # Job periódico de monitoreo
         interval = int(os.getenv("CHECK_INTERVAL", "60"))
         self.app.job_queue.run_repeating(
             self.check_all_alerts,
             interval=interval,
-            first=10,  # Esperar 10s antes del primer chequeo
+            first=10,
         )
 
         logger.info(f"🚀 Bot iniciado. Monitoreando cada {interval}s.")
