@@ -1,0 +1,8 @@
+python-telegram-bot==21.6
+python-binance==1.0.19
+yfinance==0.2.40
+pandas==2.2.2
+ta==0.11.0
+aiohttp==3.10.5
+apscheduler==3.10.4
+python-dotenv==1.0.1

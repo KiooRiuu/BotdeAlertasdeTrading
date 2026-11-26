@@ -1,0 +1,36 @@
+{
+  "alerts": [
+    {
+      "symbol": "BTCUSDT",
+      "type": "crypto",
+      "take_profit": 105000.00,
+      "stop_loss": 95000.00,
+      "enabled": true,
+      "note": "Bitcoin - vender si sube a 105k o baja a 95k"
+    },
+    {
+      "symbol": "ETHUSDT",
+      "type": "crypto",
+      "take_profit": 4500.00,
+      "stop_loss": 3200.00,
+      "enabled": true,
+      "note": "Ethereum"
+    },
+    {
+      "symbol": "AAPL",
+      "type": "stock",
+      "take_profit": 250.00,
+      "stop_loss": 200.00,
+      "enabled": false,
+      "note": "Apple Inc - ejemplo acciones"
+    },
+    {
+      "symbol": "EURUSD=X",
+      "type": "forex",
+      "take_profit": 1.12,
+      "stop_loss": 1.05,
+      "enabled": false,
+      "note": "Euro/Dólar - ejemplo forex"
+    }
+  ]
+}
